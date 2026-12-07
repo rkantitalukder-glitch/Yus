@@ -1348,6 +1348,10 @@ private fun WebViewGridCard(
                         val targetVis = if (shouldBeVisible) View.VISIBLE else View.INVISIBLE
                         if (wv.visibility != targetVis) {
                             wv.visibility = targetVis
+                            if (targetVis == View.VISIBLE) {
+                                wv.requestLayout()
+                                wv.invalidate()
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxSize()

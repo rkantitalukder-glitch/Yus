@@ -222,4 +222,126 @@ class ExampleRobolectricTest {
         hdr.put(dummyProtoHeader)
         return hdr.array() + zip
     }
+
+    @Test
+    fun `chrome match patterns, full script reads, and iframe injection work without Sec-Fetch-Dest`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val extManager = ExtensionManager(context)
+
+        // 1. Chrome URL pattern matching including bare & subdomain hosts
+        assertTrue(extManager.patternMatchesUrl("*://*.google.com/recaptcha/*", "https://www.google.com/recaptcha/api2/bframe?hl=en"))
+        assertTrue(extManager.patternMatchesUrl("*://*.google.com/recaptcha/*", "https://google.com/recaptcha/api2/anchor"))
+        assertTrue(extManager.patternMatchesUrl("*://*.recaptcha.net/recaptcha/*", "https://www.recaptcha.net/recaptcha/api2/bframe"))
+        assertFalse(extManager.patternMatchesUrl("*://*.google.com/recaptcha/*", "https://www.meta.ai/"))
+
+        // 2. Large (> 256 KB) JS extension bundle is NOT truncated when reading full text
+        val bigPayload = "// header\n" + "var x=1;\n".repeat(40_000) + "\n// tail_marker"
+        val zipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                val manifest = """
+                    {
+                      "manifest_version": 3,
+                      "name": "Captcha GoG Test",
+                      "version": "1.0.0",
+                      "content_scripts": [
+                        {
+                          "matches": ["*://127.0.0.1/*", "*://*.google.com/recaptcha/*"],
+                          "js": ["solver.js"],
+                          "all_frames": true,
+                          "run_at": "document_idle"
+                        }
+                      ]
+                    }
+                """.trimIndent()
+                zos.putNextEntry(ZipEntry("manifest.json"))
+                zos.write(manifest.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("solver.js"))
+                zos.write(bigPayload.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+        val ext = extManager.importExtensionFromBytes(zipBytes).getOrThrow()
+        val fullRead = extManager.readExtensionFileFullText(ext, "solver.js")
+        assertTrue(fullRead.endsWith("// tail_marker"))
+        assertFalse(fullRead.contains("[truncated]"))
+
+        // 3. Local HTTP server simulating a reCAPTCHA iframe with CSP header (no Sec-Fetch-Dest in Android WebView!)
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val serverThread = Thread {
+            runCatching {
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val html = "<html><head><title>reCAPTCHA</title></head><body><div id='rc-imageselect'></div></body></html>"
+                    val resp = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: text/html; charset=utf-8\r\n" +
+                        "Content-Security-Policy: script-src 'self'\r\n" +
+                        "Content-Length: ${html.toByteArray().size}\r\n" +
+                        "Connection: close\r\n\r\n$html"
+                    sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+            }
+        }
+        serverThread.start()
+
+        val fakeRequest = object : android.webkit.WebResourceRequest {
+            override fun getUrl() = android.net.Uri.parse("http://127.0.0.1:$port/recaptcha/api2/bframe?hl=en")
+            override fun isForMainFrame() = false
+            override fun isRedirect() = false
+            override fun hasGesture() = false
+            override fun getMethod() = "GET"
+            override fun getRequestHeaders() = mapOf("Accept" to "text/html,application/xhtml+xml")
+        }
+
+        val intercepted = extManager.maybeInterceptIframeContentScripts(fakeRequest, tabIndex = 2) { null }
+        server.close()
+        serverThread.join(2000)
+
+        assertNotNull("Expected iframe HTML interception even without Sec-Fetch-Dest", intercepted)
+        val bodyHtml = intercepted!!.data.bufferedReader().readText()
+        assertTrue(bodyHtml.contains("__lemurExtShimmed"))
+        assertTrue(bodyHtml.contains("https://app-ext.local/${ext.id}/solver.js"))
+        assertFalse(intercepted.responseHeaders.keys.any { it.equals("Content-Security-Policy", ignoreCase = true) })
+
+        extManager.removeExtension(ext.id)
+    }
+
+    @Test
+    fun `tab cycle reset keeps new meta url and avoids reverting to stale about blank`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = AppVaultStorage(context)
+        val extManager = ExtensionManager(context)
+        val controller = com.example.engine.TabAutomationController(
+            context = context,
+            slot = TabSlotId.T3,
+            storage = storage,
+            extensionManager = extManager,
+            onLog = {}
+        )
+        try {
+            val bridge = controller.AndroidEngineBridge()
+            bridge.tabsCreate("c1", """{"url":"about:blank","active":true}""")
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals("about:blank", controller.state.value.currentUrl)
+
+            bridge.clearBrowsingData("c2", """{"origins":["https://www.meta.ai"]}""", """{"cookies":true}""")
+            bridge.tabsUpdate("c3", 3002, """{"url":"https://www.meta.ai/","active":true}""")
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            assertEquals("https://www.meta.ai/", controller.state.value.currentUrl)
+            // Simulate stale about:blank onPageFinished callback arriving after tabsUpdate("https://www.meta.ai/")
+            controller.pageWebView.webViewClient.onPageFinished(controller.pageWebView, "about:blank")
+            assertEquals("https://www.meta.ai/", controller.state.value.currentUrl)
+        } finally {
+            controller.destroy()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        }
+    }
 }

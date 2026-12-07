@@ -89,12 +89,16 @@ data class InstalledExtension(
     val iconRelativePath: String?,
     val popupPage: String?,
     val optionsPage: String?,
-    val backgroundScript: String?,
+    val backgroundScripts: List<String>,
+    val backgroundIsModule: Boolean = false,
+    val manifestJson: String = "{}",
     val contentScripts: List<ContentScriptRule>,
     val fileCount: Int,
     val totalBytes: Long,
     val installDirPath: String
-)
+) {
+    val backgroundScript: String? get() = backgroundScripts.firstOrNull()
+}
 
 data class ProxyConfig(
     val enabled: Boolean = false,

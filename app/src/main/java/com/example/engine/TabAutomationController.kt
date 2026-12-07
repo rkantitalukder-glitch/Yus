@@ -54,6 +54,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -109,6 +110,12 @@ class TabAutomationController(
 
     @Volatile
     private var pageUrl: String = "about:blank"
+
+    @Volatile
+    private var expectedNavUrl: String = "about:blank"
+
+    @Volatile
+    private var lastClearBrowsingMs: Long = 0L
 
     @Volatile
     private var pageTitle: String = ""
@@ -190,6 +197,7 @@ class TabAutomationController(
             }
         }
 
+        wv.setBackgroundColor(android.graphics.Color.parseColor("#0A0E17"))
         wv.layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
@@ -246,7 +254,7 @@ class TabAutomationController(
                     }
                 }
 
-                extensionManager.maybeInterceptIframeContentScripts(request) { targetUrl ->
+                extensionManager.maybeInterceptIframeContentScripts(request, tabIndex = slot.index) { targetUrl ->
                     tabCookieManager().getCookie(targetUrl)
                 }?.let { return it }
 
@@ -256,14 +264,18 @@ class TabAutomationController(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 val targetUrl = url ?: "about:blank"
+                if (targetUrl == "about:blank" && expectedNavUrl.startsWith("http")) {
+                    return
+                }
                 pageUrl = targetUrl
                 pageLoadingStatus = "loading"
+                extensionManager.updatePageUrl(slot.index, targetUrl)
                 _state.value = _state.value.copy(
                     currentUrl = targetUrl,
                     isLoading = true
                 )
                 if (view != null) {
-                    extensionManager.injectMatchingContentScripts(view, targetUrl, "document_start")
+                    extensionManager.injectMatchingContentScripts(view, targetUrl, "document_start", tabIndex = slot.index)
                 }
                 notifyEngineTabUpdated(
                     changeInfo = JSONObject().apply {
@@ -276,15 +288,19 @@ class TabAutomationController(
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val targetUrl = url ?: pageUrl
+                if (targetUrl == "about:blank" && expectedNavUrl.startsWith("http")) {
+                    return
+                }
                 pageUrl = targetUrl
                 pageLoadingStatus = "complete"
                 pageTitle = view?.title ?: ""
+                extensionManager.updatePageUrl(slot.index, targetUrl)
                 _state.value = _state.value.copy(
                     currentUrl = targetUrl,
                     isLoading = false
                 )
                 if (view != null) {
-                    extensionManager.injectMatchingContentScripts(view, targetUrl, "document_idle")
+                    extensionManager.injectMatchingContentScripts(view, targetUrl, "document_idle", tabIndex = slot.index)
                 }
                 notifyEngineTabUpdated(
                     changeInfo = JSONObject().apply {
@@ -297,7 +313,11 @@ class TabAutomationController(
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 if (!url.isNullOrBlank() && url != pageUrl) {
+                    if (url == "about:blank" && expectedNavUrl.startsWith("http")) {
+                        return
+                    }
                     pageUrl = url
+                    extensionManager.updatePageUrl(slot.index, url)
                     _state.value = _state.value.copy(currentUrl = url)
                     notifyEngineTabUpdated(
                         changeInfo = JSONObject().apply {
@@ -571,8 +591,9 @@ class TabAutomationController(
                 pageWebView.clearHistory()
                 pageWebView.clearFormData()
                 if (hasIsolatedProfile) {
-                    tabCookieManager().removeAllCookies(null)
-                    tabCookieManager().flush()
+                    tabCookieManager().removeAllCookies {
+                        runCatching { tabCookieManager().flush() }
+                    }
                     tabWebStorage().deleteAllData()
                 } else {
                     clearCookiesForDomains(listOf("meta.com", "facebook.com", "instagram.com", "muse.ai", "tempmail.plus"))
@@ -582,9 +603,11 @@ class TabAutomationController(
                     )
                 }
                 virtualTabId = (slot.index + 1) * 1000 + virtualTabCounter.incrementAndGet()
+                expectedNavUrl = "about:blank"
                 pageUrl = "about:blank"
                 pageTitle = ""
                 pageLoadingStatus = "complete"
+                extensionManager.updatePageUrl(slot.index, "about:blank")
                 pageWebView.loadUrl("about:blank")
             }
         }
@@ -869,9 +892,12 @@ class TabAutomationController(
                     return@post
                 }
                 if (newUrl.isNotBlank()) {
+                    expectedNavUrl = newUrl
                     pageUrl = newUrl
                     pageLoadingStatus = "loading"
+                    extensionManager.updatePageUrl(slot.index, newUrl)
                     _state.value = _state.value.copy(currentUrl = newUrl, isLoading = true)
+                    pageWebView.stopLoading()
                     pageWebView.loadUrl(newUrl)
                 }
                 resolveBridgeCall(callId, true, buildTabJson(virtualTabId).toString())
@@ -886,13 +912,16 @@ class TabAutomationController(
             virtualTabId = newId
             mainHandler.post {
                 if (!destroyed) {
+                    expectedNavUrl = newUrl
                     pageUrl = newUrl
                     pageTitle = ""
                     pageLoadingStatus = if (newUrl == "about:blank") "complete" else "loading"
+                    extensionManager.updatePageUrl(slot.index, newUrl)
                     _state.value = _state.value.copy(
                         currentUrl = newUrl,
                         isLoading = newUrl != "about:blank"
                     )
+                    pageWebView.stopLoading()
                     pageWebView.loadUrl(newUrl)
                 }
                 resolveBridgeCall(callId, true, buildTabJson(newId).toString())
@@ -1042,37 +1071,61 @@ class TabAutomationController(
         @JavascriptInterface
         fun clearBrowsingData(callId: String, optionsJson: String, dataToRemoveJson: String) {
             mainHandler.post {
-                if (!destroyed) {
-                    runCatching {
-                        val hasIsolatedProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) && webProfile != null
-                        if (hasIsolatedProfile) {
-                            tabCookieManager().removeAllCookies(null)
-                            tabCookieManager().flush()
-                            tabWebStorage().deleteAllData()
-                        } else {
-                            val opts = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
-                            val originsArr = opts.optJSONArray("origins")
-                            val domains = mutableListOf<String>()
-                            if (originsArr != null) {
-                                for (i in 0 until originsArr.length()) {
-                                    val host = runCatching { android.net.Uri.parse(originsArr.getString(i)).host }.getOrNull()
-                                    if (!host.isNullOrBlank()) domains.add(host)
-                                }
-                            }
-                            if (domains.isEmpty()) {
-                                domains.addAll(listOf("meta.com", "facebook.com", "instagram.com", "muse.ai", "tempmail.plus"))
-                            }
-                            clearCookiesForDomains(domains)
-                        }
-                        pageWebView.clearCache(hasIsolatedProfile)
-                        ensureWebViewCacheDirs(context)
-                        pageWebView.evaluateJavascript(
-                            "try{localStorage.clear();sessionStorage.clear();}catch(e){}",
-                            null
-                        )
+                if (destroyed) {
+                    resolveBridgeCall(callId, true, "{}")
+                    return@post
+                }
+                val now = System.currentTimeMillis()
+                val alreadyClearedRecently = (now - lastClearBrowsingMs) < 600L
+                lastClearBrowsingMs = now
+
+                val resolved = AtomicBoolean(false)
+                fun finishClear() {
+                    if (resolved.compareAndSet(false, true)) {
+                        resolveBridgeCall(callId, true, "{}")
                     }
                 }
-                resolveBridgeCall(callId, true, "{}")
+
+                if (alreadyClearedRecently) {
+                    finishClear()
+                    return@post
+                }
+
+                mainHandler.postDelayed({ finishClear() }, 900L)
+
+                runCatching {
+                    val hasIsolatedProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) && webProfile != null
+                    pageWebView.clearCache(hasIsolatedProfile)
+                    ensureWebViewCacheDirs(context)
+                    pageWebView.evaluateJavascript(
+                        "try{localStorage.clear();sessionStorage.clear();}catch(e){}",
+                        null
+                    )
+                    if (hasIsolatedProfile) {
+                        tabWebStorage().deleteAllData()
+                        tabCookieManager().removeAllCookies {
+                            runCatching { tabCookieManager().flush() }
+                            finishClear()
+                        }
+                    } else {
+                        val opts = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
+                        val originsArr = opts.optJSONArray("origins")
+                        val domains = mutableListOf<String>()
+                        if (originsArr != null) {
+                            for (i in 0 until originsArr.length()) {
+                                val host = runCatching { android.net.Uri.parse(originsArr.getString(i)).host }.getOrNull()
+                                if (!host.isNullOrBlank()) domains.add(host)
+                            }
+                        }
+                        if (domains.isEmpty()) {
+                            domains.addAll(listOf("meta.com", "facebook.com", "instagram.com", "muse.ai", "tempmail.plus"))
+                        }
+                        clearCookiesForDomains(domains)
+                        finishClear()
+                    }
+                }.onFailure {
+                    finishClear()
+                }
             }
         }
 

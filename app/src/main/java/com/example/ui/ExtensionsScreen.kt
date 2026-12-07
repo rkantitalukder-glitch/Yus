@@ -585,8 +585,10 @@ private fun ExtensionSettingsDialog(
                                         view: WebView?,
                                         request: WebResourceRequest?
                                     ): WebResourceResponse? {
-                                        return extensionManager.shouldInterceptExtensionRequest(request)
-                                            ?: super.shouldInterceptRequest(view, request)
+                                        return extensionManager.shouldInterceptExtensionRequest(
+                                            request,
+                                            injectBridgeInHtml = true
+                                        ) ?: super.shouldInterceptRequest(view, request)
                                     }
 
                                     override fun onPageStarted(
@@ -595,12 +597,26 @@ private fun ExtensionSettingsDialog(
                                         favicon: android.graphics.Bitmap?
                                     ) {
                                         super.onPageStarted(view, url, favicon)
-                                        evaluateJavascript(extensionManager.buildContentScriptBridgeJs(ext.id), null)
+                                        evaluateJavascript(
+                                            extensionManager.buildContentScriptBridgeJs(
+                                                ext.id,
+                                                tabIndex = -1,
+                                                isBackgroundOrPopup = true
+                                            ),
+                                            null
+                                        )
                                     }
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
-                                        evaluateJavascript(extensionManager.buildContentScriptBridgeJs(ext.id), null)
+                                        evaluateJavascript(
+                                            extensionManager.buildContentScriptBridgeJs(
+                                                ext.id,
+                                                tabIndex = -1,
+                                                isBackgroundOrPopup = true
+                                            ),
+                                            null
+                                        )
                                     }
                                 }
                                 val cleanRel = pageRel.trimStart('/')
