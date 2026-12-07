@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Meta Auto</string>
+    <string name="brand_header">META AUTO PRO</string>
+    <string name="brand_subtitle">Deep Space Quad Runner</string>
+    <string name="status_ready">READY</string>
+    <string name="status_running">RUNNING</string>
+    <string name="telegram_title">AutoTask Official Channel</string>
+    <string name="telegram_url">t.me/rsmarketin</string>
+    <string name="join_label">Join</string>
+    <string name="start_all">Start All</string>
+    <string name="stop_all">Stop All</string>
+    <string name="account_password_label">Account Password (min 6 chars)</string>
+    <string name="nav_runner">Runner</string>
+    <string name="nav_extensions">Extensions</string>
+    <string name="nav_vault">Vault</string>
+    <string name="extensions_title">Browser Extensions</string>
+    <string name="extensions_subtitle">Lemur-style MV3/MV2 runtime active across all 4 WebView tabs</string>
+    <string name="add_extension_cta">Add Extension (.zip / .crx)</string>
+    <string name="vault_title">Credential Vault</string>
+    <string name="vault_subtitle">Saved Meta accounts &amp; 2FA TOTP keys</string>
+</resources>

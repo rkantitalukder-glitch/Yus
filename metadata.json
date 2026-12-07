@@ -1,0 +1,6 @@
+{
+  "name": "Meta Auto Pro",
+  "description": "Quad-tab WebView automation runner with MV3/MV2 extension runtime and XLSX Vault.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
